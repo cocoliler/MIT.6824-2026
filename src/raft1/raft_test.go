@@ -1,6 +1,5 @@
 package raft
 
-//
 // Raft tests.
 //
 // we will use the original raft_test.go to test your code for grading.
@@ -17,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"6.5840/tester1"
+	tester "6.5840/tester1"
 )
 
 // The tester generously allows solutions to complete elections in one second
