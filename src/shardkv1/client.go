@@ -9,23 +9,30 @@ package shardkv
 //
 
 import (
-	"6.5840/shardkv1/shardgrp"
+	"sync"
+	"time"
 
 	"6.5840/kvsrv1/rpc"
-	"6.5840/kvtest1"
+	kvtest "6.5840/kvtest1"
+	"6.5840/shardkv1/shardcfg"
 	"6.5840/shardkv1/shardctrler"
-	"6.5840/tester1"
+	"6.5840/shardkv1/shardgrp"
+	tester "6.5840/tester1"
 )
+
+// how long to wait before retrying after ErrWrongGroup or an unassigned shard
+const retryInterval = 10 * time.Millisecond
 
 type Clerk struct {
 	clnt *tester.Clnt
 	sck  *shardctrler.ShardCtrler
+
+	mu     sync.Mutex
 	rcks   map[tester.Tgid]*shardgrp.Clerk
-	// You will have to modify this struct.
+	cfgNum shardcfg.Tnum 
 }
 
-// The tester calls MakeClerk and passes in a shardctrler so that
-// client can call it's Query method
+
 func MakeClerk(clnt *tester.Clnt, sck *shardctrler.ShardCtrler) kvtest.IKVClerk {
 	ck := &Clerk{
 		clnt: clnt,
@@ -37,10 +44,36 @@ func MakeClerk(clnt *tester.Clnt, sck *shardctrler.ShardCtrler) kvtest.IKVClerk 
 }
 
 func (ck *Clerk) GetClerk(gid tester.Tgid) (*shardgrp.Clerk, bool) {
+	ck.mu.Lock()
+	defer ck.mu.Unlock()
 	rck, ok := ck.rcks[gid]
 	return rck, ok
 }
 
+
+func (ck *Clerk) getRck(share shardcfg.Tshid) (*shardgrp.Clerk, tester.Tgid) {
+	cfg := ck.sck.Query()
+	if cfg == nil {
+		return nil, 0
+	}
+	gid, servers, ok := cfg.GidServers(share)
+	if !ok || len(servers) == 0 {
+		return nil, gid
+	}
+
+	ck.mu.Lock()
+	defer ck.mu.Unlock()
+	if ck.cfgNum != cfg.Num {
+		ck.cfgNum = cfg.Num
+		ck.rcks = make(map[tester.Tgid]*shardgrp.Clerk)
+	}
+	rck, exist := ck.rcks[gid]
+	if !exist {
+		rck = shardgrp.MakeClerk(ck.clnt, servers)
+		ck.rcks[gid] = rck
+	}
+	return rck, gid
+}
 
 // Get a key from a shardgrp.  You can use shardcfg.Key2Shard(key) to
 // find the shard responsible for the key and ck.sck.Query() to read
@@ -48,12 +81,36 @@ func (ck *Clerk) GetClerk(gid tester.Tgid) (*shardgrp.Clerk, bool) {
 // responsible for key.  You can make a clerk for that group by
 // calling shardgrp.MakeClerk(ck.clnt, servers).
 func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
-	// You will have to modify this function.
-	return "", 0, ""
+	shared := shardcfg.Key2Shard(key)
+	for {
+		rck, _ := ck.getRck(shared)
+		if rck == nil {	
+			time.Sleep(retryInterval)
+			continue
+		}
+		s, ver, err := rck.Get(key)
+		if err == rpc.ErrWrongGroup {
+			time.Sleep(retryInterval)
+			continue
+		}
+		return s, ver, err
+	}
 }
 
-// Put a key to a shard group.
+
 func (ck *Clerk) Put(key string, value string, version rpc.Tversion) rpc.Err {
-	// You will have to modify this function.
-	return ""
+	shared := shardcfg.Key2Shard(key)
+	for {
+		rck, _ := ck.getRck(shared)
+		if rck == nil {
+			time.Sleep(retryInterval)
+			continue
+		}
+		err := rck.Put(key, value, version)
+		if err == rpc.ErrWrongGroup {
+			time.Sleep(retryInterval)
+			continue
+		}
+		return err
+	}
 }
